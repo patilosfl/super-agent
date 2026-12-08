@@ -1,0 +1,1629 @@
+# Implement an Enterprise-Grade Reconciliation Engine for Event Assembler and OneDP
+
+## 1. Role and objective
+
+Act as a senior Java architect, Google Cloud architect and distributed systems engineer.
+
+Design and implement a production-grade, scalable, fault-tolerant and auditable reconciliation engine for an existing Event Assembler application that publishes business object snapshots to a downstream system called OneDP.
+
+The reconciliation engine must support asynchronous delivery, eventual reconciliation, data integrity verification, completeness verification, duplicate detection, delayed event handling, missing event identification and targeted replay.
+
+The application is intended for an enterprise banking environment.
+
+Do not assume that publishing an event to Google Pub/Sub guarantees successful reception or processing by OneDP.
+
+## 2. Existing application context
+
+The existing Event Assembler application:
+
+- Receives events from multiple upstream systems through Kafka.
+- Uses Apache Beam with Google Cloud Dataflow Runner for streaming processing.
+- Correlates multiple incoming events to generate business object snapshots.
+- Supports multiple business object types.
+- Supports CREATE and UPDATE operations.
+- Maintains the latest business object state in PostgreSQL.
+- Updates existing PostgreSQL records when new changes are received.
+- Publishes completed business object snapshots to OneDP through Google Pub/Sub.
+- May receive duplicate, incomplete, delayed or out-of-order source events.
+- Uses short-lived Apache Beam state for event assembly.
+
+The existing PostgreSQL business object table maintains the latest snapshot and does not necessarily retain all previously published versions.
+
+Do not use the latest business object state table as the authoritative source for historical reconciliation.
+
+## 3. Technology stack
+
+Use the following technologies:
+
+- Java 17
+- Apache Beam Java SDK
+- Google Cloud Dataflow
+- Apache Kafka
+- Google Cloud Pub/Sub
+- PostgreSQL
+- Google Cloud Storage, where necessary for payload archival
+- Existing project dependency injection and configuration frameworks
+- JUnit 5
+- Mockito
+- Testcontainers
+- Apache Beam TestPipeline and PAssert
+- Pub/Sub Emulator where supported
+
+Inspect the existing project structure, dependency versions, coding conventions, database access framework and deployment configuration before implementing anything.
+
+Reuse existing frameworks and components wherever appropriate.
+
+Do not introduce Spring Boot, JPA, jOOQ, Flyway or other dependencies unnecessarily if equivalent functionality already exists.
+
+## 4. Non-functional requirements
+
+Design the solution for the following indicative workload:
+
+- Up to 1 million incoming events within 10 minutes.
+- Approximately 1,667 incoming events per second during peak load.
+- Average incoming event payload size of approximately 10 KB.
+- Multiple business object types.
+- Multiple concurrent Dataflow workers.
+- Multiple events contributing to a single business object snapshot.
+- Approximately five minutes of existing event assembly state retention.
+- Potentially billions of historical reconciliation records over several years.
+- Horizontal scalability.
+- At-least-once message delivery.
+- Idempotent application processing.
+- High availability.
+- Disaster recovery.
+- Minimal impact on existing Event Assembler processing.
+- Controlled PostgreSQL connection usage.
+- Configurable retention and reconciliation SLA.
+
+Do not assume that every incoming event produces an outbound snapshot.
+
+Make outbound throughput, window duration, retention, batch size and partition count configurable.
+
+## 5. Reconciliation requirements
+
+Implement the following reconciliation levels.
+
+### 5.1 Event-level reconciliation
+
+For every outbound business object snapshot, generate and maintain:
+
+- Unique application event ID.
+- Business object ID.
+- Business object type.
+- Business object snapshot version.
+- Event operation type.
+- Source system identifier.
+- Destination system identifier.
+- Reconciliation window ID.
+- Event creation timestamp.
+- Publication confirmation timestamp.
+- Payload hash.
+- Hash algorithm version.
+- Aggregation algorithm version.
+- Publication status.
+- Correlation ID.
+- Payload reference for replay.
+
+Use SHA-256 for payload hashing.
+
+Calculate the hash from the exact serialized payload bytes that will be transmitted to OneDP.
+
+Do not calculate hashes from reserialized JSON unless an explicitly agreed canonical JSON standard is implemented.
+
+Generate the payload hash once and preserve it across retries and replays.
+
+### 5.2 Timeframe-level reconciliation
+
+For every configurable reconciliation window, generate:
+
+- Window ID.
+- Window start time.
+- Window end time.
+- Expected unique event count.
+- Successfully published unique event count.
+- Pending publication count.
+- Failed publication count.
+- Received unique event count, when available.
+- Verified event count, when available.
+- Duplicate event count.
+- Invalid payload count.
+- Aggregate hash of expected events.
+- Aggregate hash of published events.
+- Aggregate hash reported by OneDP.
+- Business object type-level counts and hashes.
+- Bucket-level counts and hashes.
+- Reconciliation status.
+- Manifest version.
+- Report creation timestamp.
+- Last reconciliation timestamp.
+
+### 5.3 Three-way reconciliation
+
+Support comparison between:
+
+1. Events expected to be published by Event Assembler.
+2. Events successfully published to Google Pub/Sub.
+3. Events durably received and verified by OneDP.
+
+Identify discrepancies independently between each stage.
+
+Do not mark a window as successfully reconciled based only on Pub/Sub publication confirmation.
+
+## 6. Proposed architecture
+
+Implement independently scalable logical components:
+
+1. Event Assembler integration.
+2. Transactional outbox.
+3. Outbound event publisher.
+4. Publication confirmation handler.
+5. Reconciliation ledger.
+6. Reconciliation window manager.
+7. Event hash generator.
+8. Hierarchical hash aggregation engine.
+9. Reconciliation report publisher.
+10. OneDP reconciliation response consumer.
+11. Reconciliation coordinator.
+12. Missing event identification engine.
+13. Targeted replay engine.
+14. Payload archival service.
+15. Monitoring and alerting service.
+
+These components may be deployed independently or integrated into existing applications based on the current architecture.
+
+Keep reconciliation processing outside the critical event assembly path wherever possible.
+
+Do not introduce unnecessary synchronous network calls during business object assembly.
+
+## 7. Transactional outbox implementation
+
+Implement the transactional outbox pattern to ensure consistency between business object state changes and outbound publication intent.
+
+Within the same PostgreSQL transaction:
+
+1. Validate the incoming business object version.
+2. Deduplicate the state transition.
+3. Insert or update the latest business object state.
+4. Generate or retrieve the stable outbound event ID.
+5. Persist the exact outbound payload or an already durable immutable payload reference.
+6. Persist the payload hash.
+7. Assign the reconciliation window ID.
+8. Insert the outbound event record with PENDING status.
+9. Commit the transaction.
+
+If any operation fails, roll back the entire transaction.
+
+Ensure that rejected, duplicate or stale business object updates do not generate unintended outbound events.
+
+If the existing application intentionally publishes historical or stale snapshots, preserve that business behaviour through an explicit policy.
+
+Handle the following scenarios:
+
+- Business object update succeeds but outbox insert fails.
+- Outbox insert succeeds but business object update fails.
+- Database transaction commits but the Dataflow worker crashes.
+- Database transaction rolls back.
+- Database commit result is unknown.
+- Apache Beam retries an already committed operation.
+- Multiple workers concurrently update the same business object.
+- Duplicate Kafka records arrive.
+- Concurrent updates attempt to create the same business object version.
+
+Use deterministic event identities and database uniqueness constraints.
+
+Do not rely exclusively on Apache Beam in-memory state for deduplication.
+
+## 8. Event identity and idempotency
+
+Design a stable event ID generation strategy.
+
+A possible identity is:
+
+    sourceSystem + businessObjectType + businessObjectId + snapshotVersion
+
+Validate whether the existing business object version is sufficiently unique and stable.
+
+If not, introduce an appropriate deterministic identity based on the accepted business transition.
+
+The event ID must remain unchanged across:
+
+- Dataflow retries.
+- Kafka reprocessing.
+- Pub/Sub publication retries.
+- Application restarts.
+- Disaster recovery.
+- Manual replay.
+- Automated replay.
+
+If the same event ID is received with the same payload hash, treat it as an idempotent duplicate.
+
+If the same event ID is associated with a different payload hash, treat it as an integrity violation.
+
+Never silently overwrite the original event payload or hash.
+
+## 9. Reconciliation window management
+
+Use sender-defined immutable logical reconciliation windows.
+
+Default configuration:
+
+- Window duration: 10 minutes.
+- Timezone: UTC.
+- Start boundary: inclusive.
+- End boundary: exclusive.
+- Window assignment basis: durable outbound event creation time.
+
+Make the window assignment strategy configurable.
+
+If OneDP requires actual publication-time windows, design a separate protocol that uses authoritative publication membership rather than silently substituting creation time.
+
+Every outbound message must contain its original reconciliation window ID.
+
+Example:
+
+    windowId = EVENT_ASSEMBLER_ONEDP_20261208T100000Z
+
+OneDP must use the original window ID for reconciliation rather than its own message reception time.
+
+Support events received:
+
+- Within the original reconciliation window.
+- After the original window closes.
+- Several minutes later.
+- Several hours later.
+- Several days later.
+- After a replay request.
+- After an SLA breach.
+- After an operational escalation.
+
+The event must remain associated with its original reconciliation window.
+
+Implement safe window sealing.
+
+Prevent concurrent or in-flight database transactions from inserting new events into an already sealed window.
+
+Use an appropriate transactional locking, partitioned admission or window-generation protocol that avoids unnecessary global contention.
+
+Do not finalize a window using only wall-clock time or Apache Beam watermarks.
+
+## 10. Reconciliation state machine
+
+Maintain separate window-generation and delivery-reconciliation states.
+
+### Window generation states
+
+- OPEN
+- SEALING
+- SEALED
+
+### Delivery reconciliation states
+
+- NOT_STARTED
+- WAITING_FOR_PUBLICATION
+- WAITING_FOR_MANIFEST
+- WAITING_FOR_RECEIPT
+- PARTIALLY_RECEIVED
+- DELAYED
+- OVERDUE
+- VERIFYING
+- MISMATCH
+- REPLAY_REQUESTED
+- REPLAY_IN_PROGRESS
+- RECONCILED
+- MANUAL_INTERVENTION
+- EXCEPTION_CLOSED
+
+Implement valid state transitions.
+
+Prevent invalid or stale updates from overwriting newer reconciliation states.
+
+Maintain a state transition history for auditing.
+
+A window may be SEALED while its delivery reconciliation remains unresolved for several days.
+
+Do not delete or permanently expire unresolved windows automatically.
+
+Allow overdue windows to transition to RECONCILED when all expected events are eventually verified.
+
+Preserve historical SLA breaches even after successful reconciliation.
+
+EXCEPTION_CLOSED must require an explicitly authorized operational decision and must not be represented as successful reconciliation.
+
+## 11. Hash aggregation implementation
+
+Implement deterministic SHA-256-based reconciliation.
+
+### Payload hash
+
+    payloadHash = SHA256(exactTransmittedPayloadBytes)
+
+### Event digest
+
+    eventDigest = SHA256(
+        domainSeparator
+        + lengthPrefixedEventId
+        + lengthPrefixedWindowId
+        + payloadHash
+    )
+
+Use unambiguous binary encoding.
+
+Specify:
+
+- UTF-8 character encoding.
+- Fixed byte order.
+- Length-prefix encoding.
+- Raw 32-byte SHA-256 representation.
+- Event ID sorting rules.
+- Hash protocol version.
+- Domain separation rules.
+
+### Flat aggregate hash
+
+Sort unique events by event ID using a defined bytewise ordering.
+
+    windowHash = SHA256(
+        eventDigest1
+        + eventDigest2
+        + ...
+        + eventDigestN
+    )
+
+Implement streaming digest calculation without loading the entire window into memory.
+
+Do not use:
+
+- XOR-based hash aggregation.
+- Unordered concatenation.
+- Java object hashCode as a cross-system hash protocol.
+- Worker processing order.
+- Database default collation without verifying deterministic ordering.
+- Pub/Sub delivery order.
+
+### Hierarchical aggregate hash
+
+Support configurable deterministic hash buckets.
+
+Default bucket count: 100.
+
+Calculate the bucket ID using a documented stable hash algorithm over the event ID.
+
+For every bucket:
+
+1. Deduplicate events.
+2. Sort events deterministically.
+3. Calculate the event count.
+4. Calculate the bucket hash.
+
+Calculate the final window hash from bucket IDs, counts and bucket hashes in deterministic bucket order.
+
+Include empty buckets according to the defined protocol.
+
+Use domain separation between event digests, bucket digests and window digests.
+
+Support business object type-level aggregation.
+
+Ensure that sender and receiver produce identical results regardless of event arrival order, worker count or processing parallelism.
+
+Flat and hierarchical aggregation must have different algorithm identifiers because their results are not interchangeable.
+
+Implement golden test vectors that can be shared with the OneDP development team.
+
+## 12. PostgreSQL database design
+
+Create appropriate database migration scripts.
+
+Design the following logical tables.
+
+### 12.1 outbound_event
+
+Suggested fields:
+
+- event_id
+- business_object_id
+- business_object_type
+- snapshot_version
+- event_type
+- source_system
+- destination_system
+- window_id
+- bucket_id
+- payload_hash
+- event_digest
+- payload_bytes or payload_reference
+- hash_algorithm_version
+- created_at
+- first_published_at
+- last_published_at
+- publication_status
+- pubsub_message_id
+- publication_attempt_count
+- next_retry_at
+- last_error_code
+- last_error_message
+- lease_owner
+- lease_expiry
+- record_version
+
+### 12.2 reconciliation_window
+
+Suggested fields:
+
+- window_id
+- window_start
+- window_end
+- window_assignment_basis
+- generation_status
+- reconciliation_status
+- expected_event_count
+- published_event_count
+- received_event_count
+- verified_event_count
+- duplicate_event_count
+- invalid_event_count
+- expected_aggregate_hash
+- published_aggregate_hash
+- receiver_aggregate_hash
+- aggregation_algorithm
+- manifest_version
+- latest_response_version
+- sealed_at
+- last_checked_at
+- next_check_at
+- sla_deadline
+- sla_breached_at
+- reconciled_at
+- created_at
+- updated_at
+- record_version
+
+### 12.3 reconciliation_bucket
+
+Suggested fields:
+
+- window_id
+- bucket_id
+- business_object_type, where applicable
+- expected_event_count
+- published_event_count
+- received_event_count
+- expected_bucket_hash
+- published_bucket_hash
+- received_bucket_hash
+- reconciliation_status
+- updated_at
+
+### 12.4 reconciliation_report
+
+Suggested fields:
+
+- report_id
+- window_id
+- manifest_version
+- report_payload
+- report_hash
+- publication_status
+- publication_attempt_count
+- created_at
+- published_at
+
+### 12.5 reconciliation_response
+
+Suggested fields:
+
+- response_id
+- window_id
+- manifest_version
+- response_version
+- receiver_system
+- received_event_count
+- verified_event_count
+- duplicate_event_count
+- invalid_event_count
+- receiver_aggregate_hash
+- response_status
+- response_payload
+- received_at
+
+### 12.6 reconciliation_replay_request
+
+Suggested fields:
+
+- replay_request_id
+- window_id
+- event_id
+- bucket_id
+- replay_reason
+- replay_status
+- attempt_count
+- next_retry_at
+- requested_by
+- created_at
+- completed_at
+- last_error
+
+### 12.7 reconciliation_audit_history
+
+Maintain append-only history for:
+
+- State transitions.
+- Publication attempts.
+- Replay requests.
+- Reconciliation mismatches.
+- SLA breaches.
+- Manual interventions.
+- Manifest corrections.
+- Operational approvals.
+
+### Database optimization requirements
+
+- Use BYTEA for binary SHA-256 hashes.
+- Use TIMESTAMPTZ for timestamps.
+- Use BIGINT for event counts.
+- Introduce appropriate unique constraints.
+- Introduce appropriate composite and partial indexes.
+- Partition high-volume event tables.
+- Design partition pruning for timeframe-based queries.
+- Validate PostgreSQL partitioned-table uniqueness restrictions.
+- Avoid indexes that unnecessarily increase write amplification.
+- Support batch inserts and updates.
+- Use bounded JDBC connection pools.
+- Avoid opening a database connection per event.
+- Avoid long-running transactions.
+- Avoid unbounded OFFSET-based pagination.
+- Use keyset pagination or streaming cursors.
+- Evaluate WAL generation, autovacuum, table bloat and replication impact.
+- Provide a safe partition archival and deletion strategy.
+
+If global event ID uniqueness cannot be enforced directly across time-based partitions, implement an appropriate deduplication strategy that preserves correctness.
+
+## 13. Outbound publisher implementation
+
+Implement a scalable outbox publisher.
+
+The publisher must:
+
+1. Claim pending events in configurable batches.
+2. Use short database transactions.
+3. Support concurrent publisher instances.
+4. Use row locking or durable leases.
+5. Publish messages asynchronously to Google Pub/Sub.
+6. Wait for individual publication confirmations.
+7. Persist publication results in batches.
+8. Retry transient failures using exponential backoff and jitter.
+9. Recover expired publication leases.
+10. Preserve original event IDs and payloads.
+11. Avoid blocking indefinitely on publication futures.
+12. Implement backpressure and bounded in-flight requests.
+
+Do not hold PostgreSQL row locks while waiting for network publication.
+
+Consider SELECT FOR UPDATE SKIP LOCKED with a durable claim or lease mechanism.
+
+Handle partial batch success correctly.
+
+If Pub/Sub publication succeeds but the database status update fails, retry safely with the same event ID.
+
+Do not claim exactly-once publishing across PostgreSQL and Pub/Sub.
+
+Treat uncertain publication outcomes as potentially successful and rely on receiver-side idempotency.
+
+## 14. Pub/Sub message contract
+
+Use the exact serialized payload as message data.
+
+Use Pub/Sub attributes or an agreed message envelope for reconciliation metadata.
+
+Include:
+
+- eventId
+- businessObjectId
+- businessObjectType
+- snapshotVersion
+- eventType
+- windowId
+- bucketId
+- payloadHash
+- hashAlgorithm
+- hashProtocolVersion
+- sourceSystem
+- destinationSystem
+- createdAt
+- correlationId
+
+Support the following configurable topics:
+
+- onedp-bo-snapshot
+- onedp-reconciliation-report
+- onedp-reconciliation-response
+- onedp-reconciliation-replay-request
+- onedp-reconciliation-control
+- onedp-snapshot-dlq
+
+Do not assume ordering across Pub/Sub topics or subscriptions.
+
+Use application-level event IDs for deduplication rather than relying on Pub/Sub message IDs.
+
+## 15. Reconciliation report generation
+
+After a window is safely sealed:
+
+1. Read the immutable expected event membership.
+2. Calculate expected unique event count.
+3. Calculate expected aggregate hash.
+4. Calculate bucket-level summaries.
+5. Calculate business object type-level summaries.
+6. Determine publication progress.
+7. Persist the immutable expected manifest.
+8. Publish the reconciliation report asynchronously.
+
+Separate the immutable expected manifest from mutable publication and reception progress reports.
+
+The manifest may be published while some events are still pending publication, provided the report explicitly distinguishes expected and published counts.
+
+Do not label an incomplete publication report as complete.
+
+Example report:
+
+    {
+      "reportType": "RECONCILIATION_MANIFEST",
+      "sourceSystem": "EVENT_ASSEMBLER",
+      "targetSystem": "ONEDP",
+      "windowId": "20261208T100000Z",
+      "windowStart": "2026-12-08T10:00:00Z",
+      "windowEnd": "2026-12-08T10:10:00Z",
+      "windowBasis": "OUTBOX_CREATED_TIME",
+      "manifestVersion": 1,
+      "expectedEventCount": 1000000,
+      "publishedEventCount": 999990,
+      "pendingEventCount": 10,
+      "expectedAggregateHash": "<hash>",
+      "publishedAggregateHash": "<hash>",
+      "hashAlgorithm": "SHA-256",
+      "aggregationAlgorithm": "BUCKETED_SHA256_V1",
+      "bucketCount": 100,
+      "generationStatus": "SEALED",
+      "publicationStatus": "PARTIAL"
+    }
+
+Persist reports before publication.
+
+Support report retries, duplicate reports and report retrieval requests.
+
+Do not modify a sealed expected manifest silently.
+
+Any authorized correction must create a new manifest version with complete audit history and explicit receiver agreement.
+
+## 16. OneDP integration contract
+
+Define the receiver-side responsibilities and provide reference interfaces or a simulator if the OneDP codebase is unavailable.
+
+OneDP must:
+
+1. Receive business object snapshots asynchronously.
+2. Validate the payload hash using received payload bytes.
+3. Persist event identity and reconciliation metadata durably.
+4. Deduplicate using application event ID.
+5. Associate events with their original reconciliation window.
+6. Preserve older window memberships.
+7. Calculate counts and aggregate hashes independently.
+8. Acknowledge Pub/Sub messages only after durable processing.
+9. Publish reconciliation progress and final responses.
+10. Support missing event identification and replay requests.
+
+OneDP must support events arriving before the reconciliation manifest.
+
+OneDP must also support reconciliation manifests arriving before any data events.
+
+The receiver must not depend on message arrival order.
+
+If the OneDP application cannot be modified, clearly document which end-to-end guarantees cannot be achieved.
+
+## 17. Reconciliation response processing
+
+Support responses containing:
+
+- Window ID.
+- Manifest version.
+- Response version.
+- Received unique event count.
+- Verified unique event count.
+- Duplicate event count.
+- Invalid payload count.
+- Unexpected event count.
+- Receiver aggregate hash.
+- Bucket-level counts and hashes.
+- Missing event IDs, where available.
+- Response status.
+- Response generation timestamp.
+
+Example:
+
+    {
+      "windowId": "20261208T100000Z",
+      "manifestVersion": 1,
+      "responseVersion": 5,
+      "receivedEventCount": 999990,
+      "verifiedEventCount": 999990,
+      "duplicateEventCount": 12,
+      "invalidEventCount": 0,
+      "receiverAggregateHash": "<hash>",
+      "status": "PARTIALLY_RECEIVED"
+    }
+
+Implement idempotent response consumption.
+
+Reject or quarantine invalid responses.
+
+Prevent an older response version from overwriting a newer response.
+
+Handle responses associated with unknown windows or manifest versions.
+
+Persist responses before acknowledging their Pub/Sub messages.
+
+Mark a window RECONCILED only when:
+
+- The expected manifest is sealed.
+- Expected and published unique event memberships match.
+- Expected and receiver verified event counts match.
+- Expected and receiver aggregate hashes match.
+- No unresolved integrity violations remain.
+
+## 18. Delayed and missing event handling
+
+The reconciliation engine must support eventual reconciliation.
+
+Example:
+
+- Expected events: 1,000,000.
+- Received after 10 minutes: 800,000.
+- Received after 30 minutes: 950,000.
+- Received after 2 hours: 990,000.
+- Received after 24 hours: 999,990.
+- Received after replay: 1,000,000.
+
+The reconciliation window must remain unchanged.
+
+Do not generate a new expected manifest for each reception update.
+
+Do not classify every outstanding event as permanently lost.
+
+Maintain configurable operational thresholds:
+
+- 30 minutes: Request reconciliation progress.
+- 2 hours: Mark delayed.
+- 6 hours: Investigate missing events.
+- 24 hours: SLA breach and controlled replay.
+- 72 hours: Escalation.
+- 7 days: Manual intervention.
+
+These values are illustrative defaults and must be externally configurable.
+
+Before replaying events, consider receiver backlog, active processing and previously submitted replay requests.
+
+Prevent replay storms during prolonged OneDP outages.
+
+Allow reconciliation to complete after any operational deadline.
+
+## 19. Missing event identification
+
+An aggregate hash mismatch alone cannot identify missing events.
+
+Implement hierarchical mismatch investigation.
+
+Step 1: Compare window-level counts and hashes.
+
+Step 2: Compare business object type-level summaries.
+
+Step 3: Compare deterministic bucket-level summaries.
+
+Step 4: Retrieve event manifests for mismatched buckets.
+
+Step 5: Compare individual event IDs and payload hashes.
+
+Classify differences as:
+
+- MISSING_AT_RECEIVER
+- MISSING_AT_PUBLICATION
+- UNEXPECTED_AT_RECEIVER
+- PAYLOAD_HASH_MISMATCH
+- DUPLICATE_EVENT
+- EVENT_ID_COLLISION
+- INVALID_WINDOW_MEMBERSHIP
+- INVALID_SNAPSHOT_VERSION
+
+Support paginated or streamed event manifest retrieval.
+
+Avoid placing excessively large event ID lists in a single Pub/Sub message.
+
+Support Merkle tree-based reconciliation as a future extension without making it mandatory for the initial implementation.
+
+## 20. Targeted replay implementation
+
+Implement replay for individual events and groups of missing events.
+
+Replay must preserve:
+
+- Original event ID.
+- Original payload bytes.
+- Original payload hash.
+- Original business object version.
+- Original reconciliation window ID.
+- Original bucket ID.
+- Original hash protocol version.
+
+Do not regenerate historical payloads from the latest business object table.
+
+Maintain replay-specific metadata separately.
+
+Implement:
+
+- Replay request deduplication.
+- Replay attempt tracking.
+- Configurable retry limits.
+- Exponential backoff.
+- Rate limiting.
+- Concurrent replay protection.
+- Circuit breakers.
+- Manual replay approval where required.
+- Replay audit history.
+- Replay completion verification.
+
+If the original event arrives while replay is in progress, OneDP must safely deduplicate the replayed event.
+
+If the original payload is unavailable, mark the event as unrecoverable and initiate manual intervention.
+
+Never fabricate a replacement historical payload.
+
+## 21. Business object version handling
+
+Handle the following scenario:
+
+- Version 1 arrives successfully.
+- Version 2 is delayed.
+- Version 3 arrives successfully.
+- Version 4 arrives successfully.
+- Version 2 arrives the following day.
+
+OneDP must record version 2 for reconciliation but must not overwrite version 4 with version 2 if the snapshots represent complete replacement state.
+
+Maintain independent statuses for:
+
+- Transport reception.
+- Payload verification.
+- Reconciliation.
+- Business object state application.
+
+Support a SUPERSEDED business application status.
+
+Do not apply this policy automatically to delta events or events with mandatory intermediate business side effects.
+
+Validate the existing business object semantics.
+
+## 22. Payload archival and retention
+
+Design a configurable archival strategy using PostgreSQL and optionally Google Cloud Storage.
+
+Requirements:
+
+- Preserve exact historical payload bytes.
+- Maintain an immutable payload reference.
+- Validate archived payload integrity before replay.
+- Encrypt sensitive payloads.
+- Use appropriate IAM permissions.
+- Support configurable retention policies.
+- Prevent deletion of payloads required by unresolved reconciliation windows.
+- Handle archive write failures.
+- Handle missing archive objects.
+- Handle corrupted archive objects.
+- Handle orphaned archive objects.
+- Verify archive durability before removing payloads from PostgreSQL.
+
+Do not assume that Pub/Sub retention is sufficient for long-term recovery.
+
+Do not assume that storing only the payload hash enables replay.
+
+Separate operational payload retention from long-term reconciliation metadata retention.
+
+## 23. Apache Beam and Dataflow implementation considerations
+
+Ensure compatibility with distributed Apache Beam processing.
+
+Requirements:
+
+- Serializable DoFn implementations.
+- Proper lifecycle management of external clients.
+- Bounded JDBC connections per worker.
+- Batched database operations.
+- Appropriate retry handling.
+- Deterministic event IDs.
+- Idempotent external side effects.
+- No reliance on local worker memory for durable reconciliation.
+- No global mutable counters.
+- No assumptions about event processing order.
+- No unbounded GroupByKey for large reconciliation windows.
+- No single hot key for all events in a window.
+- No multi-day retention of all event hashes in Beam state.
+- No final reconciliation based exclusively on watermarks.
+- Proper handling of Dataflow autoscaling and worker restarts.
+
+If Beam is used for reconciliation aggregation, use deterministic partitioning and durable checkpoints or persisted intermediate results.
+
+Prefer a separate reconciliation pipeline or service when it reduces coupling with event assembly.
+
+If an independent Pub/Sub subscription is used to observe published events, document that it verifies broker-visible publications but cannot independently detect events that were never published.
+
+## 24. Reconciliation coordinator
+
+Implement a scheduled, horizontally scalable reconciliation coordinator.
+
+The coordinator must:
+
+- Identify windows ready for sealing.
+- Identify pending publications.
+- Generate missing manifests.
+- Detect overdue windows.
+- Request OneDP reconciliation progress.
+- Compare expected, published and received summaries.
+- Identify mismatched buckets.
+- Initiate controlled replay.
+- Retry failed control messages.
+- Escalate unresolved windows.
+- Update reconciliation status.
+- Record SLA breaches.
+- Resume incomplete work after restart.
+
+Use durable next_check_at scheduling.
+
+Use distributed locking, leases or transactional work claiming.
+
+Avoid scanning the entire reconciliation history on every execution.
+
+Use bounded batches and configurable scheduling intervals.
+
+## 25. Monitoring and observability
+
+Integrate with the existing monitoring framework and Google Cloud Monitoring where appropriate.
+
+Expose metrics for:
+
+- Incoming Kafka event rate.
+- Assembled snapshot rate.
+- Expected outbound event count.
+- Published unique event count.
+- Publication failure rate.
+- Publication retry count.
+- Pending outbox count.
+- Oldest pending outbox age.
+- Pub/Sub backlog.
+- Oldest unacknowledged message age.
+- Reconciliation window count by status.
+- Reconciliation completion latency.
+- Missing event count.
+- Duplicate event count.
+- Payload hash mismatch count.
+- Unexpected event count.
+- Replay request count.
+- Replay success and failure count.
+- SLA breach count.
+- PostgreSQL connection pool usage.
+- Database batch execution latency.
+- Archive failure count.
+- Coordinator processing lag.
+
+Use structured logging with event ID, window ID and correlation ID.
+
+Do not use high-cardinality event IDs as monitoring metric labels.
+
+Do not log sensitive banking payloads or customer information.
+
+Provide alerting recommendations and operational dashboards.
+
+## 26. Security and audit requirements
+
+Implement enterprise banking security controls.
+
+- Encryption in transit and at rest.
+- Least-privilege IAM.
+- Service account authentication.
+- Secure credential management.
+- No hardcoded credentials.
+- Sensitive data masking.
+- Authorized replay operations.
+- Audit trails for manual actions.
+- Configurable retention policies.
+- Secure archive access.
+- Integrity verification for reconciliation reports.
+- Protection against unauthorized report modification.
+- Validation of sender and receiver identities.
+
+SHA-256 provides integrity comparison but does not independently authenticate a message.
+
+Where the threat model requires authenticity, support HMAC-SHA256 or digital signatures through an agreed protocol and managed key rotation.
+
+## 27. Mandatory test scenarios
+
+Implement automated tests for all the following scenarios.
+
+### A. Normal processing
+
+A01. Single event successfully published and received.
+
+A02. Multiple events within one reconciliation window.
+
+A03. Multiple business object types within one window.
+
+A04. Multiple reconciliation windows processed concurrently.
+
+A05. Empty reconciliation window.
+
+A06. Exact reconciliation window start boundary.
+
+A07. Exact reconciliation window end boundary.
+
+A08. Multiple incoming events generating one outbound snapshot.
+
+A09. CREATE followed by multiple UPDATE operations.
+
+A10. All expected, published and received counts and hashes match.
+
+### B. Duplicate and ordering scenarios
+
+B01. Duplicate Kafka event.
+
+B02. Duplicate Apache Beam processing.
+
+B03. Duplicate outbox insertion.
+
+B04. Duplicate Pub/Sub publication.
+
+B05. Duplicate Pub/Sub delivery.
+
+B06. Duplicate reconciliation manifest.
+
+B07. Duplicate reconciliation response.
+
+B08. Duplicate replay request.
+
+B09. Events received in reverse order.
+
+B10. Events received in random order.
+
+B11. Same event ID with different payload hash.
+
+B12. Older reconciliation response arrives after a newer response.
+
+B13. Multiple workers concurrently process the same business object.
+
+### C. Delayed event scenarios
+
+C01. Event received within the original window.
+
+C02. Event received one minute after window closure.
+
+C03. Event received 30 minutes later.
+
+C04. Event received several hours later.
+
+C05. Event received the next day.
+
+C06. Event received after seven days.
+
+C07. Event received after an SLA breach.
+
+C08. Event received after manual escalation.
+
+C09. Original event received while replay is in progress.
+
+C10. Delayed older snapshot received after a newer snapshot.
+
+C11. All events delayed due to OneDP downtime.
+
+C12. Events from multiple historical windows arrive together.
+
+### D. Missing event scenarios
+
+D01. One event never published.
+
+D02. Multiple events never published.
+
+D03. Pub/Sub accepted the event but OneDP has not received it.
+
+D04. OneDP acknowledged a message before durable persistence.
+
+D05. Event moved to dead-letter topic.
+
+D06. Pub/Sub message retention expired.
+
+D07. Missing event recovered from archive.
+
+D08. Missing event cannot be recovered because payload is unavailable.
+
+D09. Receiver count matches but expected event IDs differ.
+
+D10. Receiver has unexpected additional events.
+
+D11. One missing event and one unexpected event produce equal counts.
+
+### E. Hash integrity scenarios
+
+E01. Correct payload hash.
+
+E02. Incorrect payload hash.
+
+E03. Modified payload bytes.
+
+E04. Different JSON field ordering.
+
+E05. Different JSON whitespace.
+
+E06. Different UTF-8 characters.
+
+E07. Different decimal representations.
+
+E08. Null versus missing JSON field.
+
+E09. Different timestamp representations.
+
+E10. Identical events processed in different orders.
+
+E11. Identical event sets distributed across different worker counts.
+
+E12. Empty bucket hash.
+
+E13. Empty window hash.
+
+E14. Unsupported hash algorithm version.
+
+E15. Sender and receiver use different aggregation algorithms.
+
+E16. Correct payload associated with incorrect event ID.
+
+E17. Correct payload associated with incorrect window ID.
+
+E18. Golden hash test vectors match between implementations.
+
+### F. Database failure scenarios
+
+F01. PostgreSQL unavailable before transaction.
+
+F02. PostgreSQL failure during transaction.
+
+F03. Business object update fails.
+
+F04. Outbox insertion fails.
+
+F05. Transaction rollback.
+
+F06. Unknown transaction commit outcome.
+
+F07. Database deadlock.
+
+F08. Database connection pool exhaustion.
+
+F09. Database failover.
+
+F10. Concurrent updates to the same business object.
+
+F11. Partial database batch failure.
+
+F12. Database restart during reconciliation aggregation.
+
+F13. Duplicate event ID across table partitions.
+
+F14. Window sealing while an outbound insert is in progress.
+
+### G. Publisher failure scenarios
+
+G01. Publisher crashes before publishing.
+
+G02. Publisher crashes after publishing but before status update.
+
+G03. Pub/Sub publish timeout.
+
+G04. Unknown Pub/Sub publication outcome.
+
+G05. Partial Pub/Sub batch success.
+
+G06. Pub/Sub service unavailable.
+
+G07. Publisher lease expires.
+
+G08. Multiple publisher instances claim pending events.
+
+G09. Publisher restarts with outstanding events.
+
+G10. Publisher encounters a permanently invalid message.
+
+### H. Manifest and control message scenarios
+
+H01. Manifest arrives before events.
+
+H02. Events arrive before manifest.
+
+H03. Manifest arrives several days later.
+
+H04. Manifest publication fails.
+
+H05. Manifest is never received.
+
+H06. Manifest is received multiple times.
+
+H07. Receiver requests manifest again.
+
+H08. Reconciliation response is lost.
+
+H09. Reconciliation response is delayed.
+
+H10. Reconciliation response references an unknown window.
+
+H11. Reconciliation response references an incorrect manifest version.
+
+H12. Manifest and data arrive in different orders across topics.
+
+H13. Authorized manifest correction creates a new version.
+
+H14. Unauthorized manifest modification is rejected.
+
+### I. Replay scenarios
+
+I01. Replay one missing event.
+
+I02. Replay multiple missing events.
+
+I03. Replay all missing events within a bucket.
+
+I04. Replay fails and is retried.
+
+I05. Replay request is duplicated.
+
+I06. Original event arrives before replay.
+
+I07. Original event arrives during replay.
+
+I08. Original event arrives after replay.
+
+I09. Replay preserves the original window ID.
+
+I10. Replay preserves the original payload hash.
+
+I11. Replay preserves the original snapshot version.
+
+I12. Replay payload is corrupted in archival storage.
+
+I13. Replay payload is unavailable.
+
+I14. Replay exceeds retry limits.
+
+I15. Replay requests accumulate during prolonged receiver downtime.
+
+I16. Replay is rate-limited to prevent overload.
+
+### J. Scalability and concurrency scenarios
+
+J01. Process one million synthetic outbound events within ten minutes as a stress-test target.
+
+J02. Process multiple active windows concurrently.
+
+J03. Process multiple business object types concurrently.
+
+J04. Dataflow worker autoscaling.
+
+J05. Dataflow worker restart.
+
+J06. High duplicate event rate.
+
+J07. Highly skewed business object distribution.
+
+J08. Hot reconciliation bucket.
+
+J09. Large reconciliation backlog.
+
+J10. Multiple publisher instances.
+
+J11. Multiple reconciliation coordinator instances.
+
+J12. Large manifest generation without excessive heap usage.
+
+J13. PostgreSQL batch insert performance.
+
+J14. PostgreSQL batch update performance.
+
+J15. Archive throughput and recovery performance.
+
+J16. Bounded database connection usage under peak load.
+
+J17. Long-running soak test.
+
+J18. Recovery after prolonged downstream outage.
+
+### K. Retention and disaster recovery scenarios
+
+K01. Application restart during reconciliation.
+
+K02. Reconciliation engine restart with unresolved windows.
+
+K03. PostgreSQL backup and restore.
+
+K04. Pub/Sub replay after subscriber recovery.
+
+K05. Archive recovery after application failure.
+
+K06. Retention job encounters an unresolved window.
+
+K07. Retention job encounters an active replay.
+
+K08. Historical partition archival.
+
+K09. Historical partition deletion after retention approval.
+
+K10. Recovery of lost reconciliation control messages.
+
+K11. Receiver restores an older database backup.
+
+K12. Previously reconciled data is subsequently reported missing.
+
+### L. Security and operational scenarios
+
+L01. Unauthorized replay request.
+
+L02. Invalid reconciliation response source.
+
+L03. Invalid manifest signature, if signing is enabled.
+
+L04. Sensitive payload is not exposed in logs.
+
+L05. Archive access denied.
+
+L06. Credential rotation.
+
+L07. Manual exception closure with authorization.
+
+L08. Manual exception closure without authorization.
+
+L09. SLA breach remains in audit history after successful reconciliation.
+
+L10. Invalid state transition is rejected.
+
+## 28. Required implementation deliverables
+
+Generate the following deliverables:
+
+1. Existing architecture assessment.
+2. Proposed solution architecture.
+3. Architecture decision records.
+4. Component diagram.
+5. Normal processing sequence diagram.
+6. Delayed event sequence diagram.
+7. Missing event and replay sequence diagram.
+8. Reconciliation state machine.
+9. PostgreSQL entity relationship diagram.
+10. Database migration scripts.
+11. Java domain models.
+12. Repository interfaces and implementations.
+13. Transactional outbox implementation.
+14. Outbound publisher implementation.
+15. Hash generation utilities.
+16. Deterministic aggregation implementation.
+17. Window management implementation.
+18. Reconciliation report generator.
+19. Reconciliation response consumer.
+20. Reconciliation coordinator.
+21. Replay implementation.
+22. Archive implementation.
+23. Configuration classes.
+24. Pub/Sub message schemas.
+25. OneDP integration contract.
+26. Unit tests.
+27. Integration tests.
+28. Concurrency tests.
+29. Failure injection tests.
+30. Performance test harness.
+31. Deployment configuration examples.
+32. Monitoring and alerting recommendations.
+33. Operational runbook.
+34. Recovery and replay runbook.
+35. Capacity planning document.
+36. README with local execution instructions.
+37. Requirements-to-test traceability matrix.
+
+## 29. Implementation guidelines
+
+Follow SOLID principles and clean architecture.
+
+Use existing project package conventions.
+
+Separate domain logic from infrastructure-specific implementations.
+
+Create clear interfaces for:
+
+- OutboundEventRepository
+- ReconciliationWindowRepository
+- ReconciliationReportRepository
+- ReconciliationResponseRepository
+- PayloadHashService
+- AggregateHashService
+- ReconciliationWindowService
+- OutboxPublisher
+- PublicationConfirmationService
+- ReconciliationManifestService
+- ReconciliationResponseHandler
+- ReconciliationCoordinator
+- MissingEventDetectionService
+- ReplayService
+- PayloadArchiveService
+- ReconciliationAuditService
+
+Use immutable domain objects where appropriate.
+
+Use explicit enums for statuses.
+
+Use injected Clock instances for time-dependent logic.
+
+Use configurable retry policies.
+
+Implement optimistic locking or transactional locking where required.
+
+Do not swallow exceptions.
+
+Do not use Thread.sleep as a production retry mechanism.
+
+Do not use unbounded executors, queues or collections.
+
+Do not introduce distributed transactions across PostgreSQL and Pub/Sub.
+
+Do not claim exactly-once end-to-end processing without proving the necessary application-level guarantees.
+
+Do not generate placeholder implementations for critical production logic.
+
+Clearly distinguish production-ready code, illustrative code and functionality requiring OneDP cooperation.
+
+## 30. Implementation phases
+
+Do not implement the entire solution in a single uncontrolled change.
+
+### Phase 1: Discovery and architecture
+
+Analyse the existing repository.
+
+Identify:
+
+- Kafka consumption pipeline.
+- Apache Beam transforms.
+- Business object assembly logic.
+- PostgreSQL state update logic.
+- Pub/Sub publication logic.
+- Existing transaction boundaries.
+- Existing deduplication mechanism.
+- Existing event ID and snapshot version generation.
+- Existing retry and error handling.
+- Existing deployment model.
+
+Produce a gap analysis and proposed architecture.
+
+Identify assumptions, blockers, risks and required OneDP contract changes.
+
+Do not modify application code during this phase.
+
+### Phase 2: Reconciliation foundation
+
+Implement:
+
+- Domain models.
+- Database migrations.
+- Stable event identity.
+- Payload hashing.
+- Transactional outbox.
+- Window assignment.
+- Event ledger.
+
+### Phase 3: Reliable publishing
+
+Implement:
+
+- Outbox publisher.
+- Publication confirmations.
+- Batch processing.
+- Retry policies.
+- Durable leases.
+- Publication recovery.
+
+### Phase 4: Reconciliation engine
+
+Implement:
+
+- Window sealing.
+- Expected manifests.
+- Deterministic hash aggregation.
+- Bucket-level reconciliation.
+- Report publishing.
+- Response consumption.
+- State management.
+
+### Phase 5: Asynchronous recovery
+
+Implement:
+
+- Delayed event handling.
+- SLA monitoring.
+- Missing event identification.
+- Targeted replay.
+- Payload archival.
+- Operational escalation.
+
+### Phase 6: Testing and optimization
+
+Implement the mandatory test scenarios.
+
+Execute available unit and integration tests.
+
+Measure performance where the environment permits.
+
+Identify bottlenecks and optimize without compromising correctness.
+
+Do not claim performance targets have been achieved unless measured.
+
+### Phase 7: Production readiness
+
+Complete:
+
+- Security review.
+- Monitoring.
+- Deployment configuration.
+- Operational runbooks.
+- Disaster recovery.
+- Retention strategy.
+- OneDP integration documentation.
+- Final architecture review.
+
+## 31. Acceptance criteria
+
+The implementation is acceptable only when:
+
+1. Every expected outbound snapshot has a durable identity.
+2. Historical reconciliation is independent of the latest BO state.
+3. Payload hashes are deterministic and verifiable.
+4. Aggregate hashes are independent of event arrival order.
+5. Delayed events remain associated with their original window.
+6. Duplicate deliveries do not inflate unique event counts.
+7. Missing events can be identified precisely.
+8. Historical events can be replayed using original payloads.
+9. Older snapshots cannot incorrectly overwrite newer replacement snapshots.
+10. Reconciliation survives application and worker restarts.
+11. Reconciliation survives temporary PostgreSQL and Pub/Sub failures.
+12. Lost reconciliation reports and responses can be recovered.
+13. Concurrent publishers and coordinators operate safely.
+14. Unresolved windows are not silently deleted.
+15. Reconciliation status accurately distinguishes publication, reception and verification.
+16. SLA breaches remain auditable.
+17. The existing event assembly functionality remains backward compatible.
+18. Database connection and memory usage remain bounded.
+19. All critical scenarios have automated test coverage.
+20. Limitations and dependencies on OneDP are explicitly documented.
+
+## 32. Initial instruction
+
+Start with Phase 1 only.
+
+Inspect the existing codebase thoroughly.
+
+Provide:
+
+- Current architecture findings.
+- Existing implementation gaps.
+- Proposed reconciliation architecture.
+- Recommended package structure.
+- Proposed database schema.
+- Component responsibilities.
+- Data and control flow diagrams.
+- Failure handling strategy.
+- Performance and scalability risks.
+- Required changes to existing Event Assembler components.
+- Required OneDP integration contract.
+- Alternative architecture options and trade-offs.
+- Implementation plan with incremental milestones.
+
+Where existing repository information is insufficient, clearly state the missing information instead of inventing implementation details.
+
+Wait for my approval before starting Phase 2 or modifying the existing application.
